@@ -202,6 +202,7 @@ class _KanbanDispatcher:
         self.settings = settings
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
         self._cap_read_warned = False
+        self._tick_count = 0  # rotation offset for tick_once(); see its docstring
 
     def refresh_caps(self, load_config) -> None:
         """Re-read the concurrency caps so a config edit applies on the next tick.
@@ -313,8 +314,27 @@ class _KanbanDispatcher:
                     conn.close()
 
     def tick_once(self) -> list[tuple[str, Optional[object]]]:
-        """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
+        """Run one dispatch_once per board, in an order rotated by tick count.
+
+        ``_board_slugs()`` returns boards in the same (effectively alphabetical)
+        order every call. ``max_in_progress`` is a HOST-level budget shared by
+        every board (see ``_tick_spawn_budget``), so a fixed scan order lets an
+        early board in that order (e.g. ``devops``) claim every freed slot
+        first, tick after tick, while a board later in the order (``sigint``,
+        ``metint``, ...) never gets a turn even though it has ready work —
+        starvation, not contention (G/BT2 audit, DEVOPS-DISPATCH-FAIR-01).
+        Rotating the start offset by one board per tick means that over
+        ``len(boards)`` ticks every board gets first crack at the shared
+        budget once, so a freed slot reaches a different board each tick
+        instead of being re-claimed by the same early board every time.
+        """
+        slugs = self._board_slugs()
+        board_count = len(slugs)
+        if board_count:
+            offset = self._tick_count % board_count
+            slugs = slugs[offset:] + slugs[:offset]
+            self._tick_count += 1
+        return [(slug, self.tick_once_for_board(slug)) for slug in slugs]
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
